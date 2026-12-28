@@ -12,6 +12,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Accounts take an optional `provider` field holding a provider registry id (`gmail`, `protonmail`, ...). The setup wizard saves the provider card you pick; `imap_add_account` and `imap_update_account` accept it (empty string clears it), and `imap_list_accounts` shows the provider in effect. When unset, the provider is recognised by IMAP host, as before. Tests in `tests/account-tools-provider.test.ts` and `tests/web-server-account-provider.test.ts`.
 - `imap_rename_folder` renames a folder in place with a single IMAP `RENAME` (#221). It takes the exact current path and the new path. It refuses, without sending `RENAME`, when the source is missing, when the destination already exists (never replaced or merged), or when either name is INBOX. Child folders are renamed with their parent and listed in `renamedChildren`. Failures return `success: false` with a `reason`. Nothing is emulated with moves or deletes. The rename never expunges: it runs under a read-only INBOX lock (EXAMINE), so imapflow never has to deselect the source with `CLOSE`, which on servers without `UNSELECT` permanently removes messages flagged `\Deleted`. `imap_folder_status` now selects its folder through the same mailbox lock instead of a direct `SELECT`, so it waits for a rename in progress and cannot re-select the source before `RENAME` is sent. Its output is unchanged. A rename the library reports as not sent returns `not_connected` instead of success. The tool is a write tool, so it is not available under `IMAP_MCP_READ_ONLY`. On Proton Mail Bridge, renaming `Labels/<name>` renames the label. Tests in `tests/folder-tools-rename.test.ts`, `tests/imap-service.test.ts`, `tests/tool-access.test.ts` and `tests/imap-service-rename-boundary.test.ts`, which runs the real imapflow against a scripted IMAP server and checks that no `CLOSE` or `EXPUNGE` is sent, with and without `UNSELECT`, including when an `imap_folder_status` call for the source runs while the rename waits for imapflow's IDLE pre-check.
 
+## [2.4.0] - 2026-12-27
+
+No tool was renamed. The new `cc` inputs are optional; `imap_get_unread_count` gains two response fields.
+
+### Added
+- `imap_reply_to_email` and `imap_forward_email` accept an optional `cc` (#219, #220). It is parsed with Nodemailer's address parser, merged with the reply-all Cc, and addresses already in To, duplicates and the account's own addresses are dropped. Without `cc` nothing changes. Tests in `tests/reply-forward-cc.test.ts`.
+
+### Fixed
+- `imap_get_unread_count` no longer reports folders it could not read as `0` unread (#246, #247). Such folders are left out of `byFolder`, every response includes `complete` (true/false) and `failedFolders` (folder names, empty on success), and when `complete` is false `totalUnread` is the subtotal of the folders that were checked. A caller that expected every requested folder as a key in `byFolder` should check `failedFolders`. Tests in `tests/folder-tools-unread-count.test.ts`.
+
+## [2.3.0] - 2026-12-27
+
+### Security
+- Confine path-based attachments and download targets to configured directories.
+  Canonical path checks reject out-of-root targets and credential-store access;
+  uploads and default download names use the same validation. Attachment bytes
+  are captured before SMTP composition instead of deferring a filesystem read.
+- Migration: stage files with `imap_upload_file`, or configure trusted additional
+  attachment roots with `IMAP_ATTACHMENT_DIRS`. Set `IMAP_DOWNLOAD_DIR` for the
+  desired download destination; relative `savePath` values start at that root.
+  The default tool permissions and credential-storage format are unchanged.
+
+### Added
+- `IMAP_MCP_MOVE_LOG`: optional CSV audit log of `imap_move_email` (one row per message: sender, subject, date, Message-ID, old/new UID, status, and a new optional `reason` input). A new file is created owner-only (0600), and its header atomically via a hard link, so concurrent writers produce one header. Rows are serialized within a process. Formula-like cells are neutralized. A failed write is reported as `logWarning` and never fails the move. `logged`/`logWarning` appear only when the variable is set. No tool was renamed and no existing shape changed. Tests in `tests/email-tools-move-log.test.ts`.
+- `ImapService.fetchEnvelopesForUids()` (decoded sender/subject/date/Message-ID for given UIDs).
+- `IMAP_MCP_MOVE_ALLOWED_FOLDERS`: optional allowlist of destination folders for `imap_move_email`. Other targets are refused before any IMAP call, including folder creation, so an unattended agent can be limited to, say, `Trash`. Names are matched exactly (INBOX case-insensitively, per RFC 3501). No tool was renamed and no input or output shape changed. Tests in `tests/email-tools-move-allowlist.test.ts`.
+
+### Fixed
+- `imap_reply_to_email` and `imap_forward_email` no longer stack subject prefixes (#203). An existing `Re:`/`AW:` (reply) or `Fwd:`/`FW:`/`WG:` (forward) prefix is recognized case-insensitively with optional whitespace before the colon, so `RE: Budget` stays `RE: Budget` instead of becoming `Re: RE: Budget`. Only the prefix for the same operation is suppressed: forwarding `Re: Budget` still gives `Fwd: Re: Budget`. Shared helper in `src/utils/subject-prefix.ts`; tests in `tests/subject-prefix.test.ts`.
+
 ## [2.2.0] - 2026-10-09
 
 No tool was renamed, and no existing input or output shape changed. The new `from` and `allowedFrom` fields are optional. Local use of the setup wizard is unchanged.
