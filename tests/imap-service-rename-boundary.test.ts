@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { ImapService } from '../src/services/imap-service.js';
 import { folderTools } from '../src/tools/folder-tools.js';
 import type { ImapAccount } from '../src/types/index.js';
-import { startFakeImapServer, type FakeImapServer } from './helpers/fake-imap-server.js';
+import { startFakeImapServer, type FakeImapServer, type FakeImapServerOptions } from './helpers/fake-imap-server.js';
 
 /**
  * imapflow's mailboxRename() deselects the source first when it is the
@@ -24,11 +24,11 @@ describe('renameFolder at the real imapflow command boundary', () => {
     server = undefined;
   });
 
-  async function setup(capabilities: string[], refuseRename?: string) {
+  async function setup(capabilities: string[], options: Partial<FakeImapServerOptions> = {}) {
     server = await startFakeImapServer({
       capabilities,
       folders: ['Projects', 'Projects/Acme'],
-      refuseRename,
+      ...options,
     });
     service = new ImapService();
     const account: ImapAccount = {
@@ -152,8 +152,24 @@ describe('renameFolder at the real imapflow command boundary', () => {
     expect([...srv.folders].sort()).toEqual(['Clients', 'Clients/Acme', 'INBOX']);
   });
 
+  it('checks the name imapflow really sends when the server has a namespace prefix', async () => {
+    const srv = await setup([], { namespacePrefix: 'INBOX/', folders: ['INBOX/Projects', 'INBOX/Projects/Acme'] });
+    vi.stubEnv('IMAP_MCP_MOVE_ALLOWED_FOLDERS', 'INBOX/Trash');
+    try {
+      await expect(service!.renameFolder('acct', 'INBOX/Projects', 'Trash'))
+        .rejects.toMatchObject({ reason: 'allowlisted_folder' });
+      expect(srv.commands.some(c => c.startsWith('RENAME'))).toBe(false);
+
+      const result = await service!.renameFolder('acct', 'INBOX/Projects', 'Clients');
+      expect(srv.commands).toContain('RENAME INBOX/Projects INBOX/Clients');
+      expect(result.newPath).toBe('INBOX/Clients');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('reports a server NO as server_refused, still without CLOSE', async () => {
-    const srv = await setup([], 'Permission denied');
+    const srv = await setup([], { refuseRename: 'Permission denied' });
     await service!.selectFolder('acct', 'Projects');
 
     await expect(service!.renameFolder('acct', 'Projects', 'Clients'))

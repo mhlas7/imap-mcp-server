@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { emailTools } from '../src/tools/email-tools.js';
 import { ImapOperationError } from '../src/utils/operation-error.js';
 
@@ -159,6 +159,51 @@ describe('imap_copy_email Tool Handler', () => {
       expect(parsed).toMatchObject({ success: false, partial: false, uncertain: false, reason, error: `refused: ${reason}` });
     },
   );
+
+  describe('with IMAP_MCP_MOVE_ALLOWED_FOLDERS', () => {
+    const copied = {
+      source: 'Work', destination: 'x', provider: null, copyRule: 'acknowledged',
+      results: [{ uid: 100, status: 'copied' }],
+    };
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it.each([undefined, false, true])(
+      'refuses an unlisted destination without any IMAP call (acknowledgeSourceMayChange: %s)',
+      async acknowledgeSourceMayChange => {
+        vi.stubEnv('IMAP_MCP_MOVE_ALLOWED_FOLDERS', 'Trash,Labels/Done');
+
+        const parsed = await call({ uid: [1, 2], targetFolder: 'Labels/Trip', acknowledgeSourceMayChange });
+
+        expect(parsed).toMatchObject({ success: false, partial: false, uncertain: false, reason: 'destination_not_allowed' });
+        expect(parsed.error).toMatch(/^Copying to "Labels\/Trip" is not allowed by IMAP_MCP_MOVE_ALLOWED_FOLDERS.*No messages were copied\.$/);
+        expect(mockImapService.copyEmail).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['labels/done', 'Labels/Done ', 'Labels/Done/Old'])('matches names exactly (%s)', async targetFolder => {
+      vi.stubEnv('IMAP_MCP_MOVE_ALLOWED_FOLDERS', 'Labels/Done');
+
+      expect(await call({ uid: 1, targetFolder })).toMatchObject({ reason: 'destination_not_allowed' });
+      expect(mockImapService.copyEmail).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a listed name', 'Trash,Labels/Done', 'Labels/Done'],
+      ['INBOX in any case', 'INBOX', 'inbox'],
+      ['anything when the variable is empty', '', 'Labels/Trip'],
+    ])('passes %s on to the copy policy', async (_label, allowed, targetFolder) => {
+      vi.stubEnv('IMAP_MCP_MOVE_ALLOWED_FOLDERS', allowed);
+      mockImapService.copyEmail.mockResolvedValueOnce(copied);
+
+      expect(await call({ uid: 100, folder: 'Work', targetFolder })).toMatchObject({ success: true });
+      expect(mockImapService.copyEmail).toHaveBeenCalledWith(
+        'acc1', 'Work', 100, targetFolder, { acknowledgeSourceMayChange: undefined },
+      );
+    });
+  });
 
   it('uses reason server_error for unexpected errors', async () => {
     mockImapService.copyEmail.mockRejectedValueOnce(new Error('Failed to reconnect'));

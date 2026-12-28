@@ -1,4 +1,5 @@
 import type { CopyBehavior } from '../providers/email-providers.js';
+import { roleName, systemRolesOf } from './folder-roles.js';
 import { isNonSelectable } from './search-folders.js';
 
 /**
@@ -44,9 +45,6 @@ export interface CopyDestinationInput {
 
 const TRASH_OR_JUNK = new Set(['\\trash', '\\junk']);
 
-/** RFC 6154 roles (plus Gmail's \Important) other than Trash and Junk. */
-const SYSTEM_ROLES = new Set(['\\all', '\\archive', '\\drafts', '\\flagged', '\\sent', '\\important']);
-
 const isInbox = (path: string) => path.toUpperCase() === 'INBOX';
 
 /** True when the server marks the folder as Trash or Spam (\Trash / \Junk,
@@ -54,22 +52,13 @@ const isInbox = (path: string) => path.toUpperCase() === 'INBOX';
  * a COPY out of Trash can restore the message (Gmail drops it from Trash once
  * it has a label) instead of leaving the original where it was. */
 export function isTrashOrJunk(specialUse: string | undefined, attributes: string[] | undefined): boolean {
-  return [...rolesOf(specialUse, attributes)].some(r => TRASH_OR_JUNK.has(r));
-}
-
-/** Every role and flag the server attached to the folder, lower-cased. */
-function rolesOf(specialUse: string | undefined, attributes: string[] | undefined): Set<string> {
-  const roles = new Set<string>();
-  for (const flag of [specialUse, ...(attributes ?? [])]) {
-    if (flag) roles.add(flag.toLowerCase());
-  }
-  return roles;
+  return systemRolesOf(specialUse, attributes).some(r => TRASH_OR_JUNK.has(r));
 }
 
 export function classifyCopyDestination({
   providerName, behavior, destination, specialUse, attributes,
 }: CopyDestinationInput): CopyDestinationClass {
-  const roles = rolesOf(specialUse, attributes);
+  const roles = systemRolesOf(specialUse, attributes);
 
   if (isNonSelectable({ attributes: attributes ?? [] })) {
     return {
@@ -81,7 +70,7 @@ export function classifyCopyDestination({
 
   // On every server: Gmail strips a message's labels when it is copied to
   // Trash or Spam, and nowhere is it a "keep it here too" request.
-  if ([...roles].some(r => TRASH_OR_JUNK.has(r))) {
+  if (roles.some(r => TRASH_OR_JUNK.has(r))) {
     return {
       kind: 'refused',
       reason: 'destination_is_trash_or_junk',
@@ -93,13 +82,13 @@ export function classifyCopyDestination({
 
   // On every server, and before any provider rule: a folder the server marks
   // with a system role is never treated as a label, whatever its path.
-  const systemRole = [...roles].find(r => SYSTEM_ROLES.has(r));
+  const [systemRole] = roles;
   if (systemRole) {
     return {
       kind: 'refused',
       reason: 'destination_is_system_folder',
       message:
-        `"${destination}" is a system folder (${specialUseName(systemRole)}), and copying into system folders is refused ` +
+        `"${destination}" is a system folder (${roleName(systemRole)}), and copying into system folders is refused ` +
         'on every server. Copy into a label or user folder instead, or use imap_move_email to move the message.',
     };
   }
@@ -133,9 +122,4 @@ export function classifyCopyDestination({
       `${on}"${destination}" is an exclusive location, not a label: a copy there can take the message out of its ` +
       `current folder.${labels ? ` Only ${labels} destinations are allowed.` : ''} To move the message, use imap_move_email.`,
   };
-}
-
-/** "\all" → "\All", for messages. */
-function specialUseName(role: string): string {
-  return `\\${role.charAt(1).toUpperCase()}${role.slice(2)}`;
 }

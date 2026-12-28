@@ -3,6 +3,8 @@ import { simpleParser } from 'mailparser';
 import { ImapAccount, EmailMessage, EmailContent, EmailBodyFormat, EmailLocation, Folder, SearchCriteria, SearchOptions, SentSaveResult, DEFAULT_BODY_MAX_LENGTH, DEFAULT_BODY_FORMAT, isSystemFlag } from '../types/index.js';
 import type { AccountManager } from './account-manager.js';
 import { htmlToMarkdown, normalizeWhitespace } from './html-to-markdown.js';
+import { roleName, systemRolesOf } from '../utils/folder-roles.js';
+import { isMoveTargetAllowed, parseMoveAllowedFolders } from '../utils/move-policy.js';
 import { assertCredentialsResolved } from '../utils/env-credentials.js';
 import { classifyCopyDestination, isTrashOrJunk } from '../utils/copy-policy.js';
 import { isNonSelectable } from '../utils/search-folders.js';
@@ -1136,6 +1138,121 @@ export class ImapService {
   }
 
   /**
+   * Original message parts needed to quote it in a reply draft: the HTML with
+   * cid: links kept (mailparser would otherwise inline images as data: URIs,
+   * which Outlook blocks), the plain text, the date, and every attachment that
+   * has a Content-ID (the caller keeps the ones the HTML references).
+   */
+  async getReplyQuoteSource(
+    accountId: string,
+    folderName: string,
+    uid: number
+  ): Promise<{
+    html?: string;
+    text?: string;
+    date?: Date;
+    inline: Array<{ cid: string; content: Buffer; contentType: string; filename: string }>;
+  }> {
+    const client = await this.ensureConnected(accountId);
+
+    let lock;
+    try {
+      lock = await client.getMailboxLock(folderName);
+      const source = await client.fetchOne(uid, { source: true }, { uid: true });
+      if (!source || !source.source) {
+        throw new Error(`Email with UID ${uid} not found`);
+      }
+      const parsed: any = await simpleParser(source.source, { keepCidLinks: true } as any);
+      const inline = (parsed.attachments || [])
+        .filter((att: any) => typeof att.contentId === 'string' && att.contentId.trim() !== '')
+        .map((att: any) => ({
+          cid: String(att.contentId).trim().replace(/^<|>$/g, ''),
+          content: att.content as Buffer,
+          contentType: att.contentType || 'application/octet-stream',
+          filename: att.filename || 'image',
+        }));
+      return {
+        html: typeof parsed.html === 'string' ? parsed.html : undefined,
+        text: typeof parsed.text === 'string' ? parsed.text : undefined,
+        date: parsed.date instanceof Date ? parsed.date : undefined,
+        inline,
+      };
+    } finally {
+      if (lock) {
+        lock.release();
+      }
+    }
+  }
+
+  /**
+   * Return every attachment of one message (filename, content type, bytes),
+   * within size limits. Used by tools that need to read attachments without
+   * knowing their names up front (e.g. DMARC report decoding).
+   *
+   * The message size the server reports (RFC822.SIZE) is checked before the
+   * message is downloaded, so an oversized message is never fetched or
+   * MIME-parsed; the downloaded length is checked again in case it differs.
+   * Because MIME decoding (base64, quoted-printable) never expands its input,
+   * this also bounds the parser's memory use. The attachment count is checked
+   * after parsing.
+   */
+  async getAllAttachments(
+    accountId: string,
+    folderName: string,
+    uid: number,
+    limits: { maxMessageBytes: number; maxAttachments: number }
+  ): Promise<{ messageBytes: number; attachments: Array<{ content: Buffer; contentType: string; filename: string }> }> {
+    const client = await this.ensureConnected(accountId);
+
+    let lock;
+    try {
+      lock = await client.getMailboxLock(folderName);
+      const meta = await client.fetchOne(uid, { size: true }, { uid: true });
+      if (!meta) {
+        throw new Error(`Email with UID ${uid} not found`);
+      }
+      const size = meta.size;
+      if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) {
+        throw new Error(`The server did not report a size for UID ${uid}; not downloaded`);
+      }
+      if (size > limits.maxMessageBytes) {
+        throw new Error(`Email UID ${uid} is ${size} bytes, over the limit of ${limits.maxMessageBytes}; not downloaded`);
+      }
+
+      const source = await client.fetchOne(uid, { source: true }, { uid: true });
+      if (!source || !source.source) {
+        throw new Error(`Email with UID ${uid} not found`);
+      }
+      if (source.source.length > limits.maxMessageBytes) {
+        throw new Error(`Email UID ${uid} downloaded as ${source.source.length} bytes, over the limit of ${limits.maxMessageBytes}`);
+      }
+
+      const parsed = await simpleParser(source.source, {
+        skipHtmlToText: true,
+        skipTextToHtml: true,
+        skipImageLinks: true,
+        skipTextLinks: true,
+      });
+      const attachments = parsed.attachments ?? [];
+      if (attachments.length > limits.maxAttachments) {
+        throw new Error(`Email UID ${uid} has ${attachments.length} attachments, over the limit of ${limits.maxAttachments}`);
+      }
+      return {
+        messageBytes: source.source.length,
+        attachments: attachments.map((att: any) => ({
+          content: att.content as Buffer,
+          contentType: att.contentType || 'application/octet-stream',
+          filename: att.filename || 'unknown',
+        })),
+      };
+    } finally {
+      if (lock) {
+        lock.release();
+      }
+    }
+  }
+
+  /**
    * Mark messages as read.
    *
    * Single-uid calls return `void` (unchanged). When `uids` is an array, the
@@ -1780,13 +1897,33 @@ export class ImapService {
         'Renaming INBOX, or renaming a folder to INBOX, is not supported',
       );
     }
-    if (folder === newName) {
-      throw new ImapOperationError('same_name', `"${folder}" already has that name`);
-    }
+    // Renaming an allowlisted folder away, or another folder to an allowlisted
+    // name, would change which folder IMAP_MCP_MOVE_ALLOWED_FOLDERS points at.
+    const allowlist = parseMoveAllowedFolders() ?? [];
+    const refuseAllowlisted = (paths: string[]) => {
+      const hit = paths.find(p => isMoveTargetAllowed(p, allowlist));
+      if (hit !== undefined) {
+        throw new ImapOperationError(
+          'allowlisted_folder',
+          `Renaming "${folder}" to "${newName}" is refused because it would change "${hit}", which is listed in IMAP_MCP_MOVE_ALLOWED_FOLDERS. Nothing was renamed.`,
+        );
+      }
+    };
+    refuseAllowlisted([folder, newName]);
 
     const client = await this.ensureConnected(accountId);
     const list = await client.list();
 
+    // imapflow puts the personal namespace prefix (e.g. "INBOX.") in front of
+    // names that lack it, so check the names it will actually send.
+    const prefix = client.namespace?.prefix ?? '';
+    const withPrefix = (path: string) => (path.startsWith(prefix) ? path : prefix + path);
+    folder = withPrefix(folder);
+    newName = withPrefix(newName);
+
+    if (folder === newName) {
+      throw new ImapOperationError('same_name', `"${folder}" already has that name`);
+    }
     const source = list.find(f => f.path === folder);
     if (!source) {
       throw new ImapOperationError('source_not_found', `Folder "${folder}" does not exist`);
@@ -1799,11 +1936,27 @@ export class ImapService {
     }
 
     const delimiter = source.delimiter;
-    const renamedChildren = delimiter
-      ? list
-          .filter(f => f.path.startsWith(folder + delimiter))
-          .map(f => ({ oldPath: f.path, newPath: newName + f.path.slice(folder.length) }))
-      : [];
+    const children = delimiter ? list.filter(f => f.path.startsWith(folder + delimiter)) : [];
+    const renamedChildren = children.map(f => ({
+      oldPath: f.path,
+      newPath: newName + f.path.slice(folder.length),
+    }));
+
+    refuseAllowlisted([folder, newName, ...renamedChildren.flatMap(c => [c.oldPath, c.newPath])]);
+
+    // Other mail clients find Sent, Trash etc. by role; renaming such a folder,
+    // or a parent of one (e.g. "[Gmail]"), breaks their folder mapping.
+    for (const f of [source, ...children]) {
+      const [role] = systemRolesOf(f.specialUse, f.flags);
+      if (role) {
+        throw new ImapOperationError(
+          'system_folder',
+          `"${f.path}" is a system folder (${roleName(role)})` +
+            (f === source ? '' : ` inside "${folder}"`) +
+            ', and renaming it would break the folder mapping of other mail clients. Nothing was renamed.',
+        );
+      }
+    }
 
     // If the source is selected, imapflow deselects it with CLOSE when the
     // server lacks UNSELECT, expunging \Deleted messages. A read-only INBOX

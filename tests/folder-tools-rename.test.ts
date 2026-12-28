@@ -53,6 +53,8 @@ describe('imap_rename_folder Tool Handler', () => {
     ['destination_exists', 'A folder named "Clients" already exists; it was not replaced'],
     ['inbox_not_supported', 'Renaming INBOX, or renaming a folder to INBOX, is not supported'],
     ['same_name', '"Projects" already has that name'],
+    ['system_folder', '"Sent" is a system folder'],
+    ['allowlisted_folder', 'Renaming is refused'],
     ['server_refused', 'Server refused'],
     ['outcome_unknown', 'did not complete'],
   ])('returns success:false with reason %s', async (reason, message) => {

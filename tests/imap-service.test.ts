@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { simpleParser } from 'mailparser';
 import { ImapService } from '../src/services/imap-service.js';
 import { ImapAccount } from '../src/types/index.js';
@@ -1216,6 +1216,120 @@ describe('ImapService', () => {
       await expect(imapService.renameFolder(mockAccount.id, from, to))
         .rejects.toMatchObject({ reason: 'inbox_not_supported' });
       expect(mockInstance.mailboxRenameMock).not.toHaveBeenCalled();
+    });
+
+    describe('system folders', () => {
+      const roles = ['\\Sent', '\\Drafts', '\\Trash', '\\Junk', '\\Archive', '\\All', '\\Flagged', '\\Important'];
+
+      it.each(roles.flatMap(role => [
+        [role, 'specialUse', { specialUse: role }],
+        [role, 'LIST flags', { flags: new Set(['\\HasNoChildren', role]) }],
+      ] as const))('refuses a folder with role %s from %s', async (_role, _from, entry) => {
+        mockInstance.listMock.mockResolvedValue([{ path: 'Gesendet', delimiter: '/', ...entry }]);
+        await imapService.connect(mockAccount);
+
+        await expect(imapService.renameFolder(mockAccount.id, 'Gesendet', 'Work'))
+          .rejects.toMatchObject({ reason: 'system_folder' });
+        expect(mockInstance.mailboxRenameMock).not.toHaveBeenCalled();
+      });
+
+      it('refuses a parent of a system folder and names the child', async () => {
+        mockInstance.listMock.mockResolvedValue([
+          { path: '[Gmail]', delimiter: '/', flags: new Set(['\\Noselect', '\\HasChildren']) },
+          { path: '[Gmail]/Sent Mail', delimiter: '/', flags: new Set(['\\Sent']), specialUse: '\\Sent' },
+        ]);
+        await imapService.connect(mockAccount);
+
+        await expect(imapService.renameFolder(mockAccount.id, '[Gmail]', 'Google'))
+          .rejects.toMatchObject({ reason: 'system_folder', message: expect.stringContaining('[Gmail]/Sent Mail') });
+        expect(mockInstance.mailboxRenameMock).not.toHaveBeenCalled();
+      });
+
+      it('still renames an ordinary folder next to a system folder', async () => {
+        mockInstance.listMock.mockResolvedValue([...folders, { path: 'Projects2', delimiter: '/', specialUse: '\\Sent' }]);
+        await imapService.connect(mockAccount);
+
+        await imapService.renameFolder(mockAccount.id, 'Projects', 'Work');
+        expect(mockInstance.mailboxRenameMock).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    describe('with IMAP_MCP_MOVE_ALLOWED_FOLDERS', () => {
+      afterEach(() => {
+        vi.unstubAllEnvs();
+      });
+
+      it.each([
+        ['the source', 'Projects', 'Projects', 'Work'],
+        ['the new name', 'Work', 'Projects', 'Work'],
+      ])('refuses when %s is listed, before any IMAP call', async (_label, allowed, from, to) => {
+        vi.stubEnv('IMAP_MCP_MOVE_ALLOWED_FOLDERS', `Other,${allowed}`);
+
+        // Not connected: reaching IMAP would fail with a different error.
+        await expect(imapService.renameFolder(mockAccount.id, from, to))
+          .rejects.toMatchObject({ reason: 'allowlisted_folder' });
+        expect(mockInstance.listMock).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['old', 'Projects/Acme/2026'],
+        ['new', 'Work/Acme'],
+      ])('refuses when the %s path of a child is listed', async (_label, allowed) => {
+        vi.stubEnv('IMAP_MCP_MOVE_ALLOWED_FOLDERS', allowed);
+        await imapService.connect(mockAccount);
+
+        await expect(imapService.renameFolder(mockAccount.id, 'Projects', 'Work'))
+          .rejects.toMatchObject({ reason: 'allowlisted_folder', message: expect.stringContaining(allowed) });
+        expect(mockInstance.mailboxRenameMock).not.toHaveBeenCalled();
+      });
+
+      it('allows a rename that touches no listed name', async () => {
+        vi.stubEnv('IMAP_MCP_MOVE_ALLOWED_FOLDERS', 'Trash,INBOX,projects');
+        await imapService.connect(mockAccount);
+
+        await imapService.renameFolder(mockAccount.id, 'Projects', 'Work');
+        expect(mockInstance.mailboxRenameMock).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    describe('with a namespace prefix', () => {
+      beforeEach(() => {
+        (mockInstance as any).namespace = { prefix: 'INBOX.', delimiter: '.' };
+        mockInstance.listMock.mockResolvedValue([
+          { path: 'INBOX', delimiter: '.' },
+          { path: 'INBOX.Projects', delimiter: '.' },
+          { path: 'INBOX.Clients', delimiter: '.' },
+        ]);
+      });
+
+      afterEach(() => {
+        delete (mockInstance as any).namespace;
+        vi.unstubAllEnvs();
+      });
+
+      it('checks the prefixed new name against the allowlist', async () => {
+        vi.stubEnv('IMAP_MCP_MOVE_ALLOWED_FOLDERS', 'INBOX.Trash');
+        await imapService.connect(mockAccount);
+
+        await expect(imapService.renameFolder(mockAccount.id, 'INBOX.Projects', 'Trash'))
+          .rejects.toMatchObject({ reason: 'allowlisted_folder' });
+        expect(mockInstance.mailboxRenameMock).not.toHaveBeenCalled();
+      });
+
+      it('checks the prefixed new name against existing folders', async () => {
+        await imapService.connect(mockAccount);
+
+        await expect(imapService.renameFolder(mockAccount.id, 'INBOX.Projects', 'Clients'))
+          .rejects.toMatchObject({ reason: 'destination_exists' });
+      });
+
+      it('sends and reports the prefixed paths', async () => {
+        await imapService.connect(mockAccount);
+
+        const result = await imapService.renameFolder(mockAccount.id, 'Projects', 'Work');
+        expect(mockInstance.mailboxRenameMock).toHaveBeenCalledWith('INBOX.Projects', 'INBOX.Work');
+        expect(result).toMatchObject({ oldPath: 'INBOX.Projects', newPath: 'INBOX.Work' });
+      });
     });
 
     it('refuses renaming a folder to its own name', async () => {

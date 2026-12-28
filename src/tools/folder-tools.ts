@@ -136,6 +136,10 @@ export function folderTools(
       'so their paths change too: renaming "Projects" to "Clients" turns "Projects/Acme" into "Clients/Acme" ' +
       '(see renamedChildren). Refuses when the source does not exist, when a folder with the new name already ' +
       'exists (it is never replaced or merged), and when either name is INBOX. ' +
+      'System folders (Sent, Drafts, Trash, Junk, Archive, All Mail, Flagged/Starred, Important) and folders that ' +
+      'contain one (e.g. "[Gmail]") are refused with reason "system_folder". If the server sets ' +
+      'IMAP_MCP_MOVE_ALLOWED_FOLDERS, a rename that would change a listed name (the folder, its new name, or a child ' +
+      'folder) is refused with reason "allowlisted_folder". ' +
       'The rename never expunges: if the folder is currently open it is first deselected by opening INBOX read-only, ' +
       'never with CLOSE, so messages flagged \\Deleted are not removed. ' +
       'On servers that expose labels as folders (Proton Mail Bridge "Labels/<name>"), renaming the folder renames the label. ' +

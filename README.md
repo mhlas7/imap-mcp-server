@@ -345,7 +345,7 @@ The read-only subset is: `imap_list_accounts`, `imap_connect`, `imap_disconnect`
 `imap_get_latest_emails`, `imap_download_attachment`, `imap_find_thread_messages`,
 `imap_find_email_by_message_id`, `imap_list_folders`, `imap_folder_status`,
 `imap_get_unread_count`, `imap_check_spam`, `imap_domain_stats`,
-`imap_list_spam_domains`.
+`imap_list_spam_domains`, `imap_get_dmarc_report`.
 
 ### Logging moves
 
@@ -368,17 +368,26 @@ Details:
 "env": { "IMAP_MCP_MOVE_LOG": "/home/me/mail-moves.csv" }
 ### Restricting move destinations
 
-`IMAP_MCP_MOVE_ALLOWED_FOLDERS` limits where `imap_move_email` may move mail,
-which is useful when an assistant runs unattended (for example a daily inbox
+`IMAP_MCP_MOVE_ALLOWED_FOLDERS` limits where `imap_move_email` may move mail and
+`imap_copy_email` may copy it, which is useful when an assistant runs unattended (for example a daily inbox
 cleanup that should only ever move to Trash). It is off unless set.
 
 | Variable | Effect |
 | --- | --- |
-| `IMAP_MCP_MOVE_ALLOWED_FOLDERS` | Comma-separated list of allowed destination folders, e.g. `Trash,INBOX`. A move to any other folder is refused before the IMAP server is contacted, so `createDestinationIfMissing` cannot create a folder outside the list. Names must match exactly as `imap_list_folders` reports them (case and spaces count, because servers may treat `Archive` and `archive` as different folders). The only exception is `INBOX`, which is case-insensitive per RFC 3501. Spaces around the commas are ignored. |
+| `IMAP_MCP_MOVE_ALLOWED_FOLDERS` | Comma-separated list of allowed destination folders, e.g. `Trash,INBOX`. A move or copy to any other folder is refused before the IMAP server is contacted (for a copy also with `acknowledgeSourceMayChange: true`), so `createDestinationIfMissing` cannot create a folder outside the list. Names must match exactly as `imap_list_folders` reports them (case and spaces count, because servers may treat `Archive` and `archive` as different folders). The only exception is `INBOX`, which is case-insensitive per RFC 3501. Spaces around the commas are ignored. |
 
 ```json
 "env": { "IMAP_MCP_MOVE_ALLOWED_FOLDERS": "Trash,INBOX" }
 ```
+
+While the variable is set, `imap_rename_folder` refuses any rename where the
+folder, its new name, or the old or new path of a child folder is on the list.
+Otherwise renaming `Trash` away and another folder to `Trash` would get around
+the restriction.
+
+For copies the list comes on top of the copy policy, which it never loosens. A
+list of only `Trash` therefore blocks every copy, because `imap_copy_email`
+refuses Trash as a destination anyway.
 
 ## Usage
 
@@ -588,6 +597,37 @@ sending, drafts, replies, and forwards.
   [Restricting move destinations](#restricting-move-destinations)): a refused
   target returns `success: false` and `movedCount: 0` without contacting the server.
 
+- **imap_get_dmarc_report**: Decode DMARC aggregate report emails (.zip, .xml.gz or .xml attachment) into a pass/fail summary. Read-only.
+  ```
+  Parameters:
+  - accountId: Account ID
+  - folder: Folder name (default: INBOX)
+  - uid: Email UID or array of up to 50 UIDs
+  - detail: "issues" (default, only records with a DKIM/SPF/DMARC failure) or "full"
+  ```
+  Returns `allPass`, overall `totals`, an `issues` list that groups failing
+  source IPs across all reports, and per-report metadata (reporting org, date
+  range, published policy). The tool makes no network requests other than
+  IMAP.
+
+  Limits, enforced before downloading (email size) and before decoding or
+  parsing (everything else):
+
+  | Limit | Value |
+  | --- | --- |
+  | Size of one email, checked against the server-reported size before it is downloaded or MIME-parsed | 8 MB |
+  | Attachments in one email | 10 |
+  | Email bytes downloaded per call, all UIDs together | 40 MB |
+  | Attachment size (compressed or not) | 5 MB |
+  | Decoded size of one report (raw XML, gzip output, stored or deflated ZIP entry) | 20 MB |
+  | Files read from one ZIP | 16 |
+  | Decoded bytes per call, all attachments together | 40 MB |
+  | Emails per call | 50 |
+  | Records and issues returned | 500 each (`recordsTruncated` / `issuesTruncated` when cut) |
+
+  An attachment over a limit is reported in `errors` for that email, and the
+  other emails are still processed.
+
 - **imap_copy_email**: Copy emails to another folder in the same account with IMAP `COPY`. The tool itself never moves, flags, deletes or expunges anything. Some providers turn a copy into a move on their side, so each destination is checked against a copy policy first (see below).
   ```
   Parameters:
@@ -612,7 +652,8 @@ sending, drafts, replies, and forwards.
   - results: [{ uid, status, uidMap?, error? }], where status is
       copied | failed | uncertain | not_attempted. uidMap appears only when
       the server reports it (UIDPLUS COPYUID).
-  - on refusal: success: false and a reason — destination_not_found,
+  - on refusal: success: false and a reason — destination_not_allowed
+      (IMAP_MCP_MOVE_ALLOWED_FOLDERS), destination_not_found,
       source_not_found, same_folder, no_uids, invalid_uids, too_many_uids,
       source_not_selectable, source_is_trash_or_junk, destination_not_selectable,
       destination_may_move_source, destination_is_trash_or_junk,
@@ -661,7 +702,9 @@ sending, drafts, replies, and forwards.
   first shows the message in both places, but once Bridge syncs with Proton
   the message is gone from its original folder.
   `acknowledgeSourceMayChange` only answers `preservation_unverified`; it
-  never overrides any other refusal. To add another
+  never overrides any other refusal, including `destination_not_allowed` when
+  `IMAP_MCP_MOVE_ALLOWED_FOLDERS` is set (see
+  [Restricting move destinations](#restricting-move-destinations)). To add another
   provider's rules, see [Adding a provider's copy behaviour](#adding-a-providers-copy-behaviour).
 
 - **imap_find_thread_messages**: Find inbox messages that belong to the same conversation threads as messages already sorted into another folder. Uses RFC 3501 HEADER search on In-Reply-To and References — works on any IMAP server.
@@ -764,6 +807,7 @@ sending, drafts, replies, and forwards.
   stored for drafts and Sent-folder copies so mail clients show it.
 
 - **imap_save_draft**: Save an email as a draft (no send). Takes the same fields as `imap_send_email`, plus `inReplyTo`, `references`, and an optional `folder` override for the Drafts folder.
+- **imap_save_reply_draft**: Save a reply to an existing email (`folder` + `uid`) as a draft (no send), quoted the way Outlook's Reply / Reply All does: your `html`/`text` on top (if you pass only `html`, the plain-text part is generated from it), a From / Sent / To / Cc / Subject block, then the original's own formatted HTML (its `<head>` styles kept) with its inline images re-attached under the same Content-IDs. The server reads the original, so long threads never pass through the caller. It replies to the original sender; `replyAll` (default `false`, like `imap_reply_to_email`) adds the other recipients and removes the account's own addresses. The `Re:` subject (an existing `Re:`/`AW:` prefix is kept) and `In-Reply-To`/`References` are set automatically. Optional `cc`, `bcc`, `attachments`, `quoteOriginal` (default `true`), `timeZone` for the Sent line (an IANA name; an unknown zone is rejected with a clear error), and `draftsFolder`. It writes to the mailbox, so it is not part of the read-only tool set; enable it explicitly with `IMAP_MCP_ENABLED_TOOLS`.
 
 - **imap_reply_to_email**: Reply to an existing email. The subject gets a `Re:` prefix unless it already starts with `Re:` or the German `AW:`, matched case-insensitively with optional whitespace before the colon (`RE: Budget` and `re:Budget` are kept as they are).
   Recipients (`to`/`cc`) are parsed with Nodemailer's address parser, the same one
@@ -845,9 +889,10 @@ sending, drafts, replies, and forwards.
       parent, so their paths change too ("Projects/Acme" becomes
       "Clients/Acme"). Derived from the folder list before the rename.
   - on failure: success: false and a reason — source_not_found,
-      destination_exists, inbox_not_supported, same_name, server_refused,
-      source_selected, not_connected (nothing was sent), or outcome_unknown
-      (the connection dropped; check imap_list_folders before retrying)
+      destination_exists, inbox_not_supported, same_name, system_folder,
+      allowlisted_folder, server_refused, source_selected, not_connected
+      (nothing was sent), or outcome_unknown (the connection dropped; check
+      imap_list_folders before retrying)
   ```
   The rename never expunges. If the source folder is the one currently open,
   it is closed first by opening INBOX read-only (EXAMINE), which deselects
@@ -857,6 +902,15 @@ sending, drafts, replies, and forwards.
   (or used as the new name), because RFC 3501 gives a rename of INBOX special
   semantics. On servers that show labels as folders (Proton Mail Bridge
   `Labels/<name>`), renaming the folder renames the label.
+  System folders (`\Sent`, `\Drafts`, `\Trash`, `\Junk`, `\Archive`, `\All`,
+  `\Flagged`, `\Important`) and folders containing one (e.g. `[Gmail]`) are
+  refused with `system_folder`, because other mail clients rely on them. The
+  role comes from the server's folder list; where the server reports none,
+  imapflow may infer it from a common name such as `Sent`, so a personal folder
+  with such a name can be refused too.
+  When `IMAP_MCP_MOVE_ALLOWED_FOLDERS` is set, a rename that would change a
+  listed name is refused with `allowlisted_folder` (see
+  [Restricting move destinations](#restricting-move-destinations)).
 
 - **imap_get_unread_count**: Count unread emails per folder, plus a total.
   The result always includes `complete` (true/false) and `failedFolders`.

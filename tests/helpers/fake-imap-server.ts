@@ -12,6 +12,8 @@ export interface FakeImapServerOptions {
   capabilities?: string[];
   /** Mailbox paths that exist; INBOX is always present. */
   folders?: string[];
+  /** Advertise NAMESPACE with this personal prefix (e.g. `INBOX/`). */
+  namespacePrefix?: string;
   /** Reply `NO` to RENAME with this text instead of performing it. */
   refuseRename?: string;
 }
@@ -37,7 +39,7 @@ function parseArgs(rest: string): string[] {
 const quote = (s: string) => `"${s.replace(/["\\]/g, c => `\\${c}`)}"`;
 
 export async function startFakeImapServer(options: FakeImapServerOptions = {}): Promise<FakeImapServer> {
-  const caps = ['IMAP4rev1', ...(options.capabilities ?? [])].join(' ');
+  const caps = ['IMAP4rev1', ...(options.namespacePrefix ? ['NAMESPACE'] : []), ...(options.capabilities ?? [])].join(' ');
   const folders = new Set(['INBOX', ...(options.folders ?? [])]);
   const commands: string[] = [];
   const sockets = new Set<net.Socket>();
@@ -126,6 +128,10 @@ export async function startFakeImapServer(options: FakeImapServerOptions = {}): 
             send(`${tag} OK RENAME completed`);
             break;
           }
+          case 'NAMESPACE':
+            send(`* NAMESPACE ((${quote(options.namespacePrefix ?? '')} "/")) NIL NIL`);
+            send(`${tag} OK NAMESPACE completed`);
+            break;
           case 'LOGOUT':
             send('* BYE logging out');
             send(`${tag} OK LOGOUT completed`);

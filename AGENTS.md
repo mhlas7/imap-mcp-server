@@ -58,7 +58,7 @@ npm run setup        # launch the web setup wizard
 ```
 
 Always run `npm run build` **and** `npm test` before committing changes that
-touch `src/`. Keep the suite green (currently 619 tests).
+touch `src/`. Keep the suite green (currently 856 tests).
 
 > Note: `npm run lint` (`tsc --noEmit`) is memory-hungry on this project — the
 > MCP SDK's `registerTool` generics are deep enough to surface a pre-existing
@@ -103,6 +103,11 @@ touch `src/`. Keep the suite green (currently 619 tests).
   tells an LLM **when and how** to use it.
 - Match the surrounding code style; keep error handling and connection cleanup
   consistent with existing tools.
+- Select mailboxes only through `client.getMailboxLock()`, never a bare
+  `client.mailboxOpen()`. The lock is what serializes selection on a pooled
+  connection: `renameFolder` holds a read-only INBOX lock so the source cannot
+  be re-selected before `RENAME`, which imapflow would otherwise deselect with
+  an expunging `CLOSE` on servers without `UNSELECT`.
 - Provider `copyBehavior` entries (`src/providers/email-providers.ts`) come
   from testing COPY against the real provider, following README → "Adding a
   provider's copy behaviour". An agent helping with that tests only on scratch
@@ -115,8 +120,3 @@ touch `src/`. Keep the suite green (currently 619 tests).
   Keep that order; path prefixes are a fallback for folders without a role.
   `ImapService.copyEmail` also refuses `\Noselect` and Trash/Junk *sources*
   before the policy runs.
-- Select mailboxes only through `client.getMailboxLock()`, never a bare
-  `client.mailboxOpen()`. The lock is what serializes selection on a pooled
-  connection: `renameFolder` holds a read-only INBOX lock so the source cannot
-  be re-selected before `RENAME`, which imapflow would otherwise deselect with
-  an expunging `CLOSE` on servers without `UNSELECT`.
